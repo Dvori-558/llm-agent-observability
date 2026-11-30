@@ -1,164 +1,72 @@
-# ערכת התחלה: ניטור סוכן השירות של "אופק רכב"
+# LLM Agent Observability
 
-החברה, הלקוחות והנתונים דמיוניים, ונכתבו לצורך התרגיל. זו אותה חברה מהתרגיל של שיעור 2.
+Tracing, storage and analytics for an LLM customer-service agent: where its time goes, where its money goes, and what happens when a tool fails.
 
-## מה יש בתיקייה
+The agent answers questions for a fictional car company ("Ofek"). It reads company documents, looks up prices and dashboard warning codes, checks free garage appointments and opens support tickets. This project instruments it end to end:
 
-| קובץ / תיקייה | מה זה |
+- **Tracing** with [Langfuse](https://langfuse.com) (OpenTelemetry): one trace per turn, a `generation` for every model call (model, tokens, cost) and a `tool` observation for every tool call, with failures marked as `ERROR`. Turns are grouped into sessions and users.
+- **Storage** in SQLite: every message and every step (model call or tool call) of every conversation, linked to its Langfuse trace by `trace_id`.
+- **An ETL pipeline** (extract → transform → load → report) that reads from the database or straight from the Langfuse API and produces KPIs, daily trends, per-step latency and cost, loop detection and an HTML report.
+- **An alert** when the last day's p95 latency is more than twice the median of the days before it.
+
+It runs without an API key: the default backend is a simulated model whose tokens, latencies and errors behave like a real agent's. Costs are computed from real model pricing. A real Claude backend is one setting away.
+
+## Findings
+
+From two weeks of simulated history (488 conversations, 779 turns) and a controlled before/after experiment:
+
+| Finding | Evidence |
 |---|---|
-| `agent/` | הסוכן: מודל, חמישה כלים ולולאה. `agent.py` הוא הלב |
-| `agent/llm.py` | שני "מודלים": מודל מדומה (חינם, בלי מפתח) ו־Claude האמיתי |
-| `agent/tools.py` | הכלים. מערכת התורים ומערכת הפניות מדומות, עם המתנות ותקלות אמיתיות |
-| `db/` | מסד הנתונים של השיחות (SQLite): `schema.sql` ו־`store.py` |
-| `analytics/` | ה־Pipeline: `extract.py`, `transform.py`, `load.py`, `report.py` |
-| `simulate.py` | מריץ שיחות של לקוחות מדומים דרך הסוכן |
-| `chat.py` | צ'אט עם הסוכן, מהטרמינל |
-| `pipeline.py` | מריץ את ה־Pipeline ומפיק דוח HTML |
-| `seed_demo.py` | שבועיים של היסטוריה מדומה, ל־Langfuse ולמסד |
-| `trace_view.py` | מציג traces בטרמינל, כשעובדים בלי Langfuse |
-| `check_setup.py` | בודק שהכול מותקן ומחובר |
-| `make_submission.py` | בודק שההגשה שלמה, ומכין את קובץ ה־zip להעלאה |
-| `data/` | מסמכי החברה מהתרגיל הקודם |
+| **An outage, found from the daily p95.** On one day p95 jumped to 44.9s (other days: 4.7–9.6s). | Tool error rate 66.7% that day. Every `open_ticket` call between 10:00 and 14:00 failed (96 of 96): the CRM was down, and the agent retried the same call in a loop. |
+| **A release that raised cost without raising quality.** v1.3 made document search return whole documents. | The model call after search read 2,854 input tokens instead of 1,485. Cost per turn +37%, thumbs-up 88.2% → 85.2%. |
+| **The slowest step** is the garage-appointment lookup. | It queried three branches one after another: 48% of the turn time in turns that use it. |
+| **The most expensive step** is the model call *after* document search, not the search itself. | 31% of all cost. Tools cost nothing; what they return is billed as input tokens on the next model call. |
 
-## התקנה
+**The fix:** query the branches in parallel, and return only the matching sections from search (top 3) instead of whole documents. Measured on the same 40 conversations (same seed):
 
-נדרש Python 3.10 ומעלה.
+| | Before | After |
+|---|---|---|
+| p95 latency | 746 ms | 579 ms (−22%) |
+| Cost per conversation | $0.0119 | $0.0101 (−15%) |
+| Answers changed | | 5 of 63: 4 better, 1 worse |
+
+Aggregate quality scores were unchanged, so I also compared the answers turn by turn. The one regression shows the trade-off: when search picks the wrong section, the model no longer has the rest of the document to fall back on. Full analysis in [REPORT.md](REPORT.md) (Hebrew).
+
+## How it works
+
+```
+simulate.py ──► agent (model + 5 tools) ──► Langfuse  (traces, sessions, scores)
+                        │
+                        └──► SQLite: conversations, messages, steps, feedback
+                                   │
+pipeline.py ◄── extract (db or Langfuse API) ──► transform ──► load ──► report (HTML)
+```
+
+| Path | What |
+|---|---|
+| `agent/agent.py` | The agent loop, with Langfuse tracing for turns, model calls and tool calls |
+| `agent/tools.py` | The tools. Garage and CRM systems are simulated, with realistic waits and failures |
+| `db/schema.sql`, `db/store.py` | The conversation database and the transactional `save_turn` |
+| `analytics/` | The pipeline: `extract.py`, `transform.py` (KPIs, percentiles, loop detection), `load.py`, `report.py` |
+| `pipeline.py` | Runs the pipeline and the p95 alert |
+| `seed_demo.py` | Generates two weeks of history, with an outage and a release hidden inside |
+| `trace_view.py` | Prints traces as a tree in the terminal, for offline mode |
+
+## Run it
+
+Python 3.10+.
 
 ```
 pip install -r requirements.txt
 python check_setup.py
-python simulate.py --n 3 --fast
+python simulate.py --n 10 --fast          # a few conversations
+python seed_demo.py                       # two weeks of history → runs/demo.db
+python pipeline.py --db runs/demo.db      # → runs/demo.html
+python pipeline.py --source langfuse      # the same metrics, from the Langfuse API
 ```
 
-## חשבון Langfuse (10 דקות, חינם)
+To send traces to Langfuse, copy `.env.example` to `.env` and add your keys. Without keys, traces are written to `runs/spans.jsonl` and `python trace_view.py` shows them.
 
-Langfuse הוא שירות בענן שמקבל את ה־traces מהקוד שלך ומציג אותם. התוכנית החינמית (Hobby) מספיקה לכל התרגיל, ולא צריך כרטיס אשראי.
+## Credits
 
-### 1. הרשמה
-
-1. נכנסים ל־https://cloud.langfuse.com.
-2. לוחצים **Sign up**. הכי פשוט להירשם עם **Google**. אפשר גם עם מייל וסיסמה, ואז צריך לאשר את המייל שנשלח.
-3. אם מופיעה שאלה על אזור (**Region**), בוחרים **EU**. אם כבר נרשמת באזור **US**, גם זה בסדר, רק צריך לזכור את זה לשלב 4.
-   איך יודעים באיזה אזור את? לפי הכתובת בדפדפן: `cloud.langfuse.com` הוא EU, ו־`us.cloud.langfuse.com` הוא US.
-
-### 2. ארגון ופרויקט
-
-1. במסך הראשון מתבקשים ליצור **Organization**. נותנים כל שם, למשל השם שלך.
-2. אם מופיע מסך של הזמנת חברי צוות (**Invite members**), מדלגים.
-3. יוצרים **Project** בשם `ofek-agent`.
-
-### 3. מפתחות
-
-1. בתוך הפרויקט: **Settings** (גלגל השיניים בתפריט הצד) ← **API Keys** ← **Create new API keys**.
-2. נפתח חלון עם שלושה ערכים: **Secret Key** (מתחיל ב־`sk-lf-`), **Public Key** (מתחיל ב־`pk-lf-`) ו־**Host**.
-3. **מעתיקים את שלושתם עכשיו.** את ה־Secret Key אפשר לראות רק פעם אחת. אם סגרת את החלון לפני שהעתקת, יוצרים זוג מפתחות חדש. זה בסדר.
-
-### 4. הקובץ `.env`
-
-1. בתיקיית התרגיל, מעתיקים את `.env.example` לקובץ חדש בשם `.env` (בדיוק כך: נקודה, ואחריה env, בלי סיומת).
-   הכי בטוח מהטרמינל, מתוך תיקיית התרגיל:
-   - Windows: `copy .env.example .env`
-   - Mac או Linux: `cp .env.example .env`
-2. פותחים את `.env` בעורך (VS Code, או Notepad), ומדביקים אחרי ה־`=`, בלי רווחים ובלי מרכאות:
-   ```
-   LANGFUSE_PUBLIC_KEY=pk-lf-...
-   LANGFUSE_SECRET_KEY=sk-lf-...
-   LANGFUSE_BASE_URL=https://cloud.langfuse.com
-   ```
-   באזור US: `LANGFUSE_BASE_URL=https://us.cloud.langfuse.com`. אפשר פשוט להעתיק את ה־Host מהחלון של המפתחות.
-3. שומרים.
-
-### 5. בדיקה
-
-```
-python check_setup.py
-```
-
-צריך להופיע ✓ ליד `the keys work`. אחר כך:
-
-```
-python simulate.py --n 1 --fast
-```
-
-מחכים חצי דקה, ופותחים ב־Langfuse את **Tracing** ← **Traces**. אם השלמת את שלב 2a, יופיע trace. לפני כן, הרשימה ריקה, וזה תקין.
-
-### אם משהו לא עובד
-
-| מה רואים | מה עושים |
-|---|---|
-| `no keys: offline mode` | הקובץ `.env` לא נמצא. בודקים שהוא בתיקיית התרגיל (ליד `check_setup.py`), ושהשם שלו `.env` |
-| ב־Windows נוצר `.env.txt` | Notepad הוסיף סיומת. משנים את השם מהטרמינל: `ren .env.txt .env` |
-| ✗ ליד `the keys work` | המפתחות הוחלפו זה בזה, יש רווח מיותר, או שהאזור לא נכון. משווים ל־Host מהחלון של המפתחות |
-| `could not reach Langfuse` | אין אינטרנט, או שרשת חוסמת. אפשר להמשיך במצב offline (למטה) ולהתחבר אחר כך |
-| ה־trace לא מופיע | מחכים 30 שניות ומרעננים. בודקים שאת מסתכלת על הפרויקט הנכון (הבורר בראש המסך) |
-
-הקובץ `.env` נשאר רק במחשב שלך. לא שולחים אותו, לא מעלים אותו ל־git, לא מצלמים אותו ולא מגישים אותו. בצילומי המסך של Langfuse לא מופיעים מפתחות, אז אותם אפשר להגיש.
-
-## כלי שורת הפקודה של Langfuse (רשות)
-
-ל־Langfuse יש גם CLI, שקורא ומעדכן את הנתונים בפרויקט ישר מהטרמינל, בלי לפתוח את האתר. נדרש Node.js.
-הוא משתמש באותם מפתחות, ואפשר להפנות אותו לקובץ `.env` של התרגיל. לדוגמה, חמשת הצעדים האחרונים שנכשלו:
-
-```
-npx @langfuse/cli --env .env api observations list --level ERROR --limit 5
-```
-
-רשימת כל הפקודות: `npx @langfuse/cli api --help`, ולכל פקודה `--help` משלה.
-הכלי נבנה גם בשביל סוכני קוד: אפשר לבקש מ־Claude Code לחקור דרכו את ה־traces שלך, למשל "מצא את ה־traces עם הכי הרבה שגיאות, והסבר מה קרה בהם".
-
-## שיתוף traces לבדיקה
-
-הפרויקט שלך ב־Langfuse פרטי, ואין למרצה גישה אליו. כדי שאפשר יהיה לבדוק, משתפים שני traces בקישור ציבורי:
-
-1. פותחים ב־Langfuse trace עם קריאה לכלי.
-2. לוחצים על התפריט **⋯** בראש ה־trace, ובוחרים **Make Public**. מופיעה הודעה שה־trace שותף, והקישור מועתק.
-3. מדביקים את הקישור בראש חלק 1 ב־`REPORT.md`. אם צריך להעתיק שוב: אותו תפריט ← **Copy share link**.
-4. חוזרים על זה עם trace שיש בו שגיאה בכלי. מוצאים אותו בסינון **Level = ERROR**.
-
-מי שמקבל קישור כזה רואה את ה־trace המלא בלי להתחבר. לכן משתפים רק traces מהתרגיל. ביטול שיתוף: אותו תפריט ← **Unshare**.
-
-**רשות:** כדי שאפשר יהיה להסתכל בכל הפרויקט שלך, למשל כשנתקעת, מזמינים את המרצה: **Settings** ← **Members**, עם הרשאת צפייה (**Viewer**). התוכנית החינמית מאפשרת שני משתמשים בפרויקט, כך שיש מקום לך ולמרצה.
-
-**בלי חשבון או בלי אינטרנט?** הכול עובד גם בלי מפתחות. ה־traces נכתבים לקובץ `runs/spans.jsonl`, ו־`python trace_view.py` מציג אותם כעץ.
-
-## המקומות שבהם כותבים קוד
-
-כל אחד מהם מסומן ב־`TODO`:
-
-- `agent/agent.py` — שלושה מקומות: trace לכל תור, generation לכל קריאה למודל, ו־tool לכל קריאה לכלי (שלב 2)
-- `db/store.py` — `save_turn` (שלב 3)
-- `analytics/transform.py` — `percentile` ו־`find_loops` (שלב 4)
-
-## המודל
-
-ברירת המחדל היא `LLM_BACKEND=sim`: מודל מדומה שבוחר כלים לפי כללים פשוטים. התשובות שלו פשוטות, אבל מספרי הטוקנים, זמני ההמתנה והטעויות שלו מתנהגים כמו של סוכן אמיתי. העלויות מחושבות לפי המחירון של `claude-sonnet-5-5`.
-
-כדי לעבוד עם Claude האמיתי: `LLM_BACKEND=anthropic` ו־`ANTHROPIC_API_KEY` בקובץ `.env`. כל התרגיל עולה בערך 30 סנט.
-
-## הגדרות לשלב 5
-
-בראש `agent/tools.py` ובראש `agent/agent.py` יש בלוק של הגדרות: `SEARCH_FULL_DOCS`, `SEARCH_TOP_K`, `PARALLEL_SLOT_LOOKUP`, `MAX_STEPS`, `REPEAT_GUARD`, `PROMPT_CACHING`. אל תשני אותן לפני שלב 5.
-
-## הגשה
-
-**מה מגישים, כדי שאפשר יהיה לבדוק:**
-
-| | מה | איפה |
-|---|---|---|
-| א | הקוד שכתבת, עם ההגדרות ששינית בשלב 5 | `agent/agent.py`, `db/store.py`, `analytics/transform.py` |
-| ב | הדוח, עם השם שלך ותשובות בכל ארבעת החלקים | `REPORT.md` |
-| ג | שני קישורים ציבוריים ל־traces: אחד עם קריאה לכלי, ואחד עם שגיאה בכלי | בראש חלק 1 ב־`REPORT.md` (ראי "שיתוף traces לבדיקה") |
-| ד | צילום מסך של session אחד עם יותר מתור אחד | בתיקייה `screenshots` |
-
-**איך מגישים:**
-
-```
-python make_submission.py
-```
-
-הסקריפט בודק שכל מה שבטבלה קיים, ומכין קובץ אחד: `lesson-03-submission.zip`, בתיקייה שמעל תיקיית התרגיל.
-הוא לא מכניס לקובץ את `.env` עם המפתחות ואת התיקייה `runs`, ועוצר אם מצא מפתח בתוך קובץ אחר.
-כל שורה עם ✗ בפלט שלו אומרת מה חסר. מתקנים ומריצים שוב, והקובץ מתעדכן.
-
-את הקובץ מעלים בדף התרגיל באתר, בחלק **הגשת התרגיל**. אפשר להגיש שוב אחרי תיקון.
-במקום הקובץ אפשר להגיש קישור למאגר ציבורי ב־GitHub עם אותם קבצים. גם אז כדאי להריץ קודם את `make_submission.py`, כדי לבדוק שלא חסר כלום.
+Built as a course exercise. The starter kit (simulated model, tools, pipeline skeleton and data) was provided by the course; I wrote the Langfuse instrumentation, `save_turn`, the percentile and loop-detection functions, the p95 alert, and the analysis. The original exercise instructions are in [docs/COURSE_INSTRUCTIONS.md](docs/COURSE_INSTRUCTIONS.md) (Hebrew). The company, customers and data are fictional.
